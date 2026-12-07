@@ -1,42 +1,57 @@
 /**
  * @author RusFortunat, i.e., Ruslan Mukhamadiarov
  */
-import java.io.BufferedWriter;
-import java.io.File;
 import java.io.FileWriter;
-import java.util.concurrent.ThreadLocalRandom;
+import java.io.IOException;
+import java.util.Arrays;
 import java.util.Random;
-import java.util.ArrayList;
-import java.util.Collections;
 
-// at the moment just 1 hidden layer, generalization will come later
+// Fully-connected network: input -> hidden (ReLU) -> output (softmax), trained with
+// cross-entropy loss and the Adam optimizer. At the moment just 1 hidden layer.
 public class Network {
     private double learningRate;
-    private int inputSize;
-    private int hiddenSize;
-    private int outputSize;
+    private final int inputSize;
+    private final int hiddenSize;
+    private final int outputSize;
     private double predictionAccuracy;
-    private double[] hiddenVector; 
-    private double[] outputVector;
+    private final double[] hiddenVector; // hidden activations after ReLU
+    private final double[] outputVector; // softmax probabilities
+    private final double[] outputDelta;  // dLoss/dLogits for the current sample
+    private final double[] hiddenDelta;  // dLoss/dHidden for the current sample
+    private final Random random;
     // NN params
-    private double[][] firstLayerWeights;
-    private double[] firstLayerBiases;
-    private double[][] secondLayerWeights;
-    private double[] secondLayerBiases;
-    // ugly, but i'm not sure it will look better if we will be passing them from method to method 
-    private double[][] GRADfirstLayerWeights;
-    private double[] GRADfirstLayerBiases;
-    private double[][] GRADsecondLayerWeights;
-    private double[] GRADsecondLayerBiases;
-	
-    // constructor; initialize a fully-connected neural network with random weights and biases
+    private final double[][] firstLayerWeights;
+    private final double[] firstLayerBiases;
+    private final double[][] secondLayerWeights;
+    private final double[] secondLayerBiases;
+    // gradients, averaged over a minibatch
+    private final double[][] GRADfirstLayerWeights;
+    private final double[] GRADfirstLayerBiases;
+    private final double[][] GRADsecondLayerWeights;
+    private final double[] GRADsecondLayerBiases;
+    // Adam optimizer state: first (m) and second (v) moment estimates of the gradients
+    private static final double BETA1 = 0.9;
+    private static final double BETA2 = 0.999;
+    private static final double EPSILON = 1e-8;
+    private long adamStep = 0;
+    private final double[][] mW1, vW1, mW2, vW2;
+    private final double[] mB1, vB1, mB2, vB2;
+
     public Network(double learningRate, int inputSize, int hiddenSize, int outputSize){
+        this(learningRate, inputSize, hiddenSize, outputSize, System.nanoTime());
+    }
+
+    // initialize a fully-connected neural network with random weights and zero biases
+    public Network(double learningRate, int inputSize, int hiddenSize, int outputSize, long seed){
         this.learningRate = learningRate;
         this.inputSize = inputSize;
         this.hiddenSize = hiddenSize;
         this.outputSize = outputSize;
+        this.random = new Random(seed);
         this.hiddenVector = new double[hiddenSize];
         this.outputVector = new double[outputSize];
+        this.outputDelta = new double[outputSize];
+        this.hiddenDelta = new double[hiddenSize];
         this.firstLayerWeights = new double[hiddenSize][inputSize];
         this.firstLayerBiases = new double[hiddenSize];
         this.secondLayerWeights = new double[outputSize][hiddenSize];
@@ -45,189 +60,210 @@ public class Network {
         this.GRADfirstLayerBiases = new double[hiddenSize];
         this.GRADsecondLayerWeights = new double[outputSize][hiddenSize];
         this.GRADsecondLayerBiases = new double[outputSize];
-		
-        // it is a good practice to limit distribution to inverse vector size 
-        double rangeW1 = 1.0/inputSize; 
+        this.mW1 = new double[hiddenSize][inputSize];
+        this.vW1 = new double[hiddenSize][inputSize];
+        this.mB1 = new double[hiddenSize];
+        this.vB1 = new double[hiddenSize];
+        this.mW2 = new double[outputSize][hiddenSize];
+        this.vW2 = new double[outputSize][hiddenSize];
+        this.mB2 = new double[outputSize];
+        this.vB2 = new double[outputSize];
+
+        // He initialization: gaussian with std = sqrt(2 / fanIn), the standard choice for ReLU layers.
+        // It keeps the scale of the activations roughly the same from layer to layer.
+        double stdW1 = Math.sqrt(2.0 / inputSize);
         for(int i = 0; i < hiddenSize; i++){
             for(int j = 0; j < inputSize; j++) {
-                firstLayerWeights[i][j] = ThreadLocalRandom.current().nextDouble(-rangeW1,rangeW1);
+                firstLayerWeights[i][j] = random.nextGaussian() * stdW1;
             }
         }
-        double rangeW2 = 1.0/hiddenSize;
+        double stdW2 = Math.sqrt(2.0 / hiddenSize);
         for(int i = 0; i < outputSize; i++){
             for(int j = 0; j < hiddenSize; j++) {
-                secondLayerWeights[i][j] = ThreadLocalRandom.current().nextDouble(-rangeW2,rangeW2);
+                secondLayerWeights[i][j] = random.nextGaussian() * stdW2;
             }
         }
     }
-	
-    // implements feed-forward propagation with ReLU activation
+
+    // feed-forward propagation:
+    // 1. hidden = ReLU(W1 * input + b1)  -- ReLU acts on the whole weighted sum, the bias is added once
+    // 2. logits = W2 * hidden + b2       -- no activation on the last layer
+    // 3. output = softmax(logits)        -- probability distribution over the labels
     public void forward(double[] input){
-        // forwardprop is very simple really; just do the following:
-        // 1. Compute [z] = [firstLayerWeights][input] + [firstLayerBiases];
-        // 2. Obtain the activation values of the hidden vector [y] by applying to [z] some activation function f([z]). 
-        //    Here we use ReLU activation: f(z) > 0 ? z : 0;
-        // 3. Repeat for the next layer with secondLayerWeights and secondLayerBiases to get the [output] vector.
-        
-        // compute hidden activation values
         for(int i = 0; i < hiddenSize; i++){
-            double sum = 0;
+            double[] weights = firstLayerWeights[i];
+            double sum = firstLayerBiases[i];
             for(int j = 0; j < inputSize; j++){
-                double activation = firstLayerWeights[i][j]*input[j] + firstLayerBiases[i];
-                if(activation > 0) sum+= activation; // ReLU activation
+                sum += weights[j] * input[j];
             }
-            hiddenVector[i] = sum;
+            hiddenVector[i] = sum > 0 ? sum : 0; // ReLU
         }
-        // compute output activations
-        double totalSum = 0.0;
+
+        double maxLogit = Double.NEGATIVE_INFINITY;
         for(int i = 0; i < outputSize; i++){
-            double sum = 0;
+            double[] weights = secondLayerWeights[i];
+            double sum = secondLayerBiases[i];
             for(int j = 0; j < hiddenSize; j++){
-                double activation = secondLayerWeights[i][j]*hiddenVector[j] + secondLayerBiases[i];
-                if(activation > 0) sum+= activation; // ReLU activation
+                sum += weights[j] * hiddenVector[j];
             }
             outputVector[i] = sum;
-            totalSum += Math.exp(sum); 
+            if(sum > maxLogit) maxLogit = sum;
         }
 
-        // SoftMax
-        for(int i = 0; i < outputSize; i++){ 
-            outputVector[i] = Math.exp(outputVector[i]) / totalSum;
+        // numerically stable softmax: subtracting the max logit doesn't change the result but prevents overflow
+        double totalSum = 0.0;
+        for(int i = 0; i < outputSize; i++){
+            outputVector[i] = Math.exp(outputVector[i] - maxLogit);
+            totalSum += outputVector[i];
         }
-    }	
-	
-    // Backpropagation; The math behind it is nicely explained in 3b1b youtube video on this topic
-    public void computeGradients(double[] inputVector, double[] targetVector, int batchSize){
-        // Second(final) layer W2 & B2 gradients
-        for(int i=0; i < outputSize; i++){
-            if(outputVector[i] > 0){ // comes from ReLU's derivative
-                for(int j = 0; j < hiddenSize; j++){
-                    if(hiddenVector[j] != 0){
-                        GRADsecondLayerWeights[i][j] += (1.0/batchSize) * 2 * (outputVector[i] - targetVector[i]) * hiddenVector[j];
-                    }
-                }
-                GRADsecondLayerBiases[i] += (1.0/batchSize) * 2 * (outputVector[i] - targetVector[i]);
-            }
-        }
-        // First(starting) layer W1 & B1 gradients
-        for(int i = 0; i < hiddenSize; i++){
-            if(hiddenVector[i] > 0){ // comes from ReLU's derivative
-                double secondLayerGrad = 0;
-                for(int k = 0; k < outputSize; k++){
-                    if(outputVector[k] > 0){ // comes from ReLU's derivative
-                        secondLayerGrad += 2.0 * (outputVector[k] - targetVector[k]) * secondLayerWeights[k][i];
-                    }
-                }
-                for(int j = 0; j < inputSize; j++){
-                    if(inputVector[j] != 0){
-                        GRADfirstLayerWeights[i][j] += (1.0/batchSize) * secondLayerGrad * inputVector[j];
-                    }
-                }
-                GRADfirstLayerBiases[i] += (1.0/batchSize) * secondLayerGrad;
-            }
+        for(int i = 0; i < outputSize; i++){
+            outputVector[i] /= totalSum;
         }
     }
-	
-    // update neural network parameters, i.e., optimizer 
-    public void backpropagateError(){       
-        // first layer W1 & B1
-        for(int i = 0; i < hiddenSize; i++){
-            for(int j = 0; j < inputSize; j++){
-                firstLayerWeights[i][j] -= learningRate * GRADfirstLayerWeights[i][j];
-            }
-            firstLayerBiases[i] -= learningRate * GRADfirstLayerBiases[i];
+
+    // Backpropagation for softmax + cross-entropy loss, L = -log(output[label]).
+    // For this pair the gradient w.r.t. the logits is simply (output - target).
+    // Must be called right after forward(inputVector). Gradients are averaged over the minibatch.
+    public void computeGradients(double[] inputVector, int label, int batchSize){
+        double scale = 1.0 / batchSize;
+        for(int k = 0; k < outputSize; k++){
+            outputDelta[k] = (outputVector[k] - (k == label ? 1.0 : 0.0)) * scale;
         }
-        // second layer W2 & W2
-        for(int i = 0; i < outputSize; i++){
+
+        // Second (final) layer W2 & B2 gradients; also propagate the error back to the hidden layer
+        Arrays.fill(hiddenDelta, 0.0);
+        for(int k = 0; k < outputSize; k++){
+            double delta = outputDelta[k];
+            double[] grad = GRADsecondLayerWeights[k];
+            double[] weights = secondLayerWeights[k];
             for(int j = 0; j < hiddenSize; j++){
-                secondLayerWeights[i][j] -= learningRate * GRADsecondLayerWeights[i][j];
+                grad[j] += delta * hiddenVector[j];
+                hiddenDelta[j] += delta * weights[j];
             }
-            secondLayerBiases[i] -= learningRate * GRADsecondLayerBiases[i];
+            GRADsecondLayerBiases[k] += delta;
         }
-    }	
-	
-    public void train(MNISTImageData trainDataMNIST, int trainingEpisodes, int batchSize){
-        double[][] trainImages = trainDataMNIST.getImages();
-        double datasetSize = trainImages.length;
-        assert datasetSize != 0;
-        int[] trainLabels = trainDataMNIST.getLabels();
-        for(int episode = 0; episode < trainingEpisodes; episode++){
-            double loss = 0; // should decrease as training goes on
 
-            // we will use this shuffle the dataset to have different minibatches each training episode
-            long seed = System.nanoTime();
-            ArrayList<Integer> indexList = new ArrayList<>();
-            for(int i = 0; i < trainImages.length; i++) indexList.add(i);
-            Collections.shuffle(indexList, new Random(seed));
-            
-            for(int minibatch = 0; minibatch < trainImages.length / batchSize; minibatch++){
-                clearGradients();
-                for(int i = 0; i < batchSize; i++){
-                    int trainImageIndex = indexList.get(i);
-                    double[] inputVector = trainImages[trainImageIndex];
-                    double[] targetVector = new double[outputSize]; // create target vector
-                    int label = trainLabels[trainImageIndex];
-                    targetVector[label] = 1.0;
-
-                    forward(inputVector); // get output vectors with probability distribution 
-                    computeGradients(inputVector, targetVector, batchSize); // compare target and output vectors
-                    for(int k = 0; k < outputSize; k++) loss += (1.0/datasetSize)*Math.pow(outputVector[k] - targetVector[k],2); // compute loss
-                }
-                backpropagateError(); // backpropagate accumulated error; optimize.step() in PyTorch
+        // First (starting) layer W1 & B1 gradients
+        for(int i = 0; i < hiddenSize; i++){
+            if(hiddenVector[i] <= 0) continue; // ReLU derivative is 0 here
+            double delta = hiddenDelta[i];
+            double[] grad = GRADfirstLayerWeights[i];
+            for(int j = 0; j < inputSize; j++){
+                grad[j] += delta * inputVector[j];
             }
-            
-            System.out.println("Episode: " + (episode+1) + ", loss = " + loss);
+            GRADfirstLayerBiases[i] += delta;
+        }
+    }
+
+    // update neural network parameters with Adam, i.e., optimizer.step() in PyTorch
+    public void backpropagateError(){
+        adamStep++;
+        double correction1 = 1.0 - Math.pow(BETA1, adamStep);
+        double correction2 = 1.0 - Math.pow(BETA2, adamStep);
+        double stepSize = learningRate * Math.sqrt(correction2) / correction1;
+
+        for(int i = 0; i < hiddenSize; i++){
+            adamUpdate(firstLayerWeights[i], GRADfirstLayerWeights[i], mW1[i], vW1[i], stepSize);
+        }
+        adamUpdate(firstLayerBiases, GRADfirstLayerBiases, mB1, vB1, stepSize);
+        for(int i = 0; i < outputSize; i++){
+            adamUpdate(secondLayerWeights[i], GRADsecondLayerWeights[i], mW2[i], vW2[i], stepSize);
+        }
+        adamUpdate(secondLayerBiases, GRADsecondLayerBiases, mB2, vB2, stepSize);
+    }
+
+    private static void adamUpdate(double[] params, double[] grads, double[] m, double[] v, double stepSize){
+        for(int j = 0; j < params.length; j++){
+            double g = grads[j];
+            m[j] = BETA1 * m[j] + (1 - BETA1) * g;
+            v[j] = BETA2 * v[j] + (1 - BETA2) * g * g;
+            params[j] -= stepSize * m[j] / (Math.sqrt(v[j]) + EPSILON);
+        }
+    }
+
+    public void train(MNISTImageData trainDataMNIST, int trainingEpisodes, int batchSize){
+        for(int episode = 0; episode < trainingEpisodes; episode++){
+            double loss = trainEpisode(trainDataMNIST, batchSize);
+            System.out.printf("Episode: %d, loss = %.5f%n", episode + 1, loss);
         }
         System.out.println("The training of neural network is done.");
     }
-	
-    public void test(MNISTImageData testDataMNIST){
+
+    // one pass over the whole shuffled training set; returns the average cross-entropy loss
+    public double trainEpisode(MNISTImageData trainDataMNIST, int batchSize){
+        double[][] trainImages = trainDataMNIST.getImages();
+        int[] trainLabels = trainDataMNIST.getLabels();
+        int datasetSize = trainImages.length;
+        if(datasetSize == 0) throw new IllegalArgumentException("Training dataset is empty");
+
+        // shuffle the dataset (Fisher-Yates) to get different minibatches each training episode
+        int[] indices = new int[datasetSize];
+        for(int i = 0; i < datasetSize; i++) indices[i] = i;
+        for(int i = datasetSize - 1; i > 0; i--){
+            int j = random.nextInt(i + 1);
+            int tmp = indices[i]; indices[i] = indices[j]; indices[j] = tmp;
+        }
+
+        double loss = 0;
+        for(int start = 0; start < datasetSize; start += batchSize){
+            int currentBatchSize = Math.min(batchSize, datasetSize - start);
+            clearGradients();
+            for(int b = 0; b < currentBatchSize; b++){
+                int imageIndex = indices[start + b];
+                int label = trainLabels[imageIndex];
+                forward(trainImages[imageIndex]);
+                computeGradients(trainImages[imageIndex], label, currentBatchSize);
+                loss -= Math.log(Math.max(outputVector[label], 1e-15));
+            }
+            backpropagateError();
+        }
+        return loss / datasetSize;
+    }
+
+    // returns the fraction of correctly predicted images
+    public double test(MNISTImageData testDataMNIST){
         double[][] testImages = testDataMNIST.getImages();
         int[] testLabels = testDataMNIST.getLabels();
 
         int correct = 0;
         for(int image = 0; image < testImages.length; image++){
-            double[] inputVector = testImages[image];
-            int target = testLabels[image];
-
-            forward(inputVector);
-            int maxLabel = getMaxIndex();
-            if(maxLabel == target) correct++; 
+            forward(testImages[image]);
+            if(getMaxIndex() == testLabels[image]) correct++;
         }
-        predictionAccuracy = 1.0*correct/testImages.length;
-        System.out.println("Fraction of correctly predicted images: " + predictionAccuracy);
+        predictionAccuracy = 1.0 * correct / testImages.length;
+        return predictionAccuracy;
     }
-	
+
     public int getMaxIndex(){
         int maxIndex = 0;
         double maxValue = outputVector[0];
         for(int i = 1; i < outputVector.length; i++){
             if(outputVector[i] > maxValue){
                 maxValue = outputVector[i];
-                maxIndex = i;        
+                maxIndex = i;
             }
         }
         return maxIndex;
     }
-    
+
     public void clearGradients(){
-        this.GRADfirstLayerWeights = null;
-        this.GRADfirstLayerBiases = null;
-        this.GRADsecondLayerWeights = null;
-        this.GRADsecondLayerBiases = null;
-        this.GRADfirstLayerWeights = new double[hiddenSize][inputSize];
-        this.GRADfirstLayerBiases = new double[hiddenSize];
-        this.GRADsecondLayerWeights = new double[outputSize][hiddenSize];
-        this.GRADsecondLayerBiases = new double[outputSize];
+        for(double[] row : GRADfirstLayerWeights) Arrays.fill(row, 0.0);
+        Arrays.fill(GRADfirstLayerBiases, 0.0);
+        for(double[] row : GRADsecondLayerWeights) Arrays.fill(row, 0.0);
+        Arrays.fill(GRADsecondLayerBiases, 0.0);
     }
 
+    public double getLearningRate(){
+        return learningRate;
+    }
 
-    // save network parameters to a file, in a coma-separated fashion
-    public void saveNetworkParameters(String filename){
+    public void setLearningRate(double learningRate){
+        this.learningRate = learningRate;
+    }
 
-        try{
-            FileWriter file = new FileWriter(filename);
-
+    // save network parameters to a file, in a comma-separated fashion
+    public void saveNetworkParameters(String filename) throws IOException{
+        try(FileWriter file = new FileWriter(filename)){
             // metadata
             file.write("Input layer size: " + inputSize
                     + "; Hidden layer size: " + hiddenSize + "; Output layer size: " + outputSize + "\n");
@@ -235,7 +271,7 @@ public class Network {
 
             file.write("First layer weights:\n");
             for(int i = 0; i < hiddenSize; i++){
-                for(int j = 0; j < hiddenSize; j++) {
+                for(int j = 0; j < inputSize; j++) {
                     file.write(firstLayerWeights[i][j] + ",");
                 }
             }
@@ -259,95 +295,7 @@ public class Network {
             for(int i = 0; i < outputSize; i++){
                 file.write(secondLayerBiases[i] + ",");
             }
-
-            file.close();
-
-        }catch(Exception e){
-            System.out.println(e.getMessage());
+            file.write("\n");
         }
-    }
-
-
-    // printers -- were used in the debug phase
-
-    public void printNetworkParameteres(){
-        System.out.println("firstLayerWeights:");
-        for(int i = 0; i < hiddenSize; i++){
-            for(int j = 0; j < hiddenSize; j++) {
-                System.out.print(firstLayerWeights[i][j] + " ");
-            }
-            System.out.println("");
-        }
-        System.out.println("\nfirstLayerBiases:");
-        for(int i = 0; i < hiddenSize; i++){
-            System.out.print(firstLayerBiases[i] + " ");
-        }
-        System.out.println("");
-        
-        System.out.println("\nsecondLayerWeights:");
-        for(int i = 0; i < outputSize; i++){
-            for(int j = 0; j < hiddenSize; j++) {
-                System.out.print(secondLayerWeights[i][j] + " ");
-            }
-            System.out.println("");
-        }
-        System.out.println("\nsecondLayerBiases:");
-        for(int i = 0; i < outputSize; i++){
-            System.out.print(secondLayerBiases[i] + " ");
-        }
-        System.out.println("\n");
-    }
-
-    
-    public void printNetworkParameteresGradients(){
-        System.out.println("GRADfirstLayerWeights:");
-        for(int i = 0; i < hiddenSize; i++){
-            for(int j = 0; j < hiddenSize; j++) {
-                System.out.print(GRADfirstLayerWeights[i][j] + " ");
-            }
-            System.out.println("");
-        }
-        System.out.println("\nGRADfirstLayerBiases:");
-        for(int i = 0; i < hiddenSize; i++){
-            System.out.print(GRADfirstLayerBiases[i] + " ");
-        }
-        System.out.println("");
-        
-        System.out.println("\nGRADsecondLayerWeights:");
-        for(int i = 0; i < outputSize; i++){
-            for(int j = 0; j < hiddenSize; j++) {
-                System.out.print(GRADsecondLayerWeights[i][j] + " ");
-            }
-            System.out.println("");
-        }
-        System.out.println("\nGRADsecondLayerBiases:");
-        for(int i = 0; i < outputSize; i++){
-            System.out.print(GRADsecondLayerBiases[i] + " ");
-        }
-        System.out.println("\n");
-    }
-    
-    public void printHiddenVector(){
-        System.out.println("Hidden vector:");
-        for(int i = 0; i < hiddenSize; i++){
-            System.out.print(hiddenVector[i] + " ");
-        }
-        System.out.println("");
-    }
-    
-    public void printOutputVector(){
-        System.out.println("Output vector:");
-        for(int i = 0; i < outputSize; i++){
-            System.out.print(outputVector[i] + " ");
-        }
-        System.out.println("");
-    }
-    
-    public void printTargetVector(double[] targetVector){
-        System.out.println("Target vector:");
-        for(int i = 0; i < outputSize; i++){
-            System.out.print(targetVector[i] + " ");
-        }
-        System.out.println("");
     }
 }

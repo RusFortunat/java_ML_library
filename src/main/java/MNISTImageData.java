@@ -1,61 +1,63 @@
 /**
- * I don't know the structure of the data files, so I followed this example of reading MNIST file:
- * https://github.com/turkdogan/mnist-data-reader
+ * Reader for the MNIST IDX files. The format is described at http://yann.lecun.com/exdb/mnist/
+ * and I followed this example of reading it: https://github.com/turkdogan/mnist-data-reader
  */
 import java.io.*;
 
-// at the moment just 1 hidden layer, generalization will come later
 public class MNISTImageData {
-    private String imagesPath;
-    private String labelsPath;
-    private int datasetSize;
-    private double[][] images; // first index for image number and second represents image itself casted onto vector
-    private int[] labels; 
+    private static final int IMAGES_MAGIC_NUMBER = 2051;
+    private static final int LABELS_MAGIC_NUMBER = 2049;
 
-    public MNISTImageData(String imagesPath, String labelsPath, int trainDatasetSize, int imageSize){
+    private final String imagesPath;
+    private final String labelsPath;
+    private final int datasetSize;
+    private final int imageSize;
+    private final double[][] images; // first index for image number and second represents image itself casted onto vector
+    private final int[] labels;
+
+    public MNISTImageData(String imagesPath, String labelsPath, int datasetSize, int imageSize){
         this.imagesPath = imagesPath;
         this.labelsPath = labelsPath;
-        this.datasetSize = trainDatasetSize;
-        this.images = new double[trainDatasetSize][imageSize];
-        this.labels = new int[trainDatasetSize];
+        this.datasetSize = datasetSize;
+        this.imageSize = imageSize;
+        this.images = new double[datasetSize][imageSize];
+        this.labels = new int[datasetSize];
     }
 
     public void loadImageData() throws IOException{
-        DataInputStream dataInputStream = new DataInputStream(new BufferedInputStream(new FileInputStream(imagesPath)));
-        int magicNumber = dataInputStream.readInt();
-        int numberOfItems = dataInputStream.readInt();
-        int nRows = dataInputStream.readInt();
-        int nCols = dataInputStream.readInt();
-        /*
-	System.out.println("magic number is " + magicNumber);
-        System.out.println("number of items is " + numberOfItems);
-        System.out.println("number of rows is: " + nRows);
-        System.out.println("number of cols is: " + nCols);
-        */
-        DataInputStream labelInputStream = new DataInputStream(new BufferedInputStream(new FileInputStream(labelsPath)));
-        int labelMagicNumber = labelInputStream.readInt();
-        int numberOfLabels = labelInputStream.readInt();
-        /*
-	System.out.println("labels magic number is: " + labelMagicNumber);
-        System.out.println("number of labels is: " + numberOfLabels);
-        */
+        try(DataInputStream imageStream = new DataInputStream(new BufferedInputStream(new FileInputStream(imagesPath)));
+            DataInputStream labelStream = new DataInputStream(new BufferedInputStream(new FileInputStream(labelsPath)))){
 
-        assert datasetSize == numberOfLabels;
+            int magicNumber = imageStream.readInt();
+            int numberOfImages = imageStream.readInt();
+            int nRows = imageStream.readInt();
+            int nCols = imageStream.readInt();
+            if(magicNumber != IMAGES_MAGIC_NUMBER){
+                throw new IOException(imagesPath + " is not an MNIST images file (magic number " + magicNumber + ")");
+            }
+            if(nRows * nCols != imageSize){
+                throw new IOException("Images are " + nRows + "x" + nCols + ", expected " + imageSize + " pixels");
+            }
 
-        for(int i = 0; i < datasetSize; i++) {
-            labels[i] = labelInputStream.readUnsignedByte();
-            double[] image = new double[nRows*nCols];
-			
-            for (int r = 0; r < nRows; r++) {
-                for (int c = 0; c < nCols; c++) {
-                    image[r*nCols + c] = dataInputStream.readUnsignedByte() / 255.0;
+            int labelMagicNumber = labelStream.readInt();
+            int numberOfLabels = labelStream.readInt();
+            if(labelMagicNumber != LABELS_MAGIC_NUMBER){
+                throw new IOException(labelsPath + " is not an MNIST labels file (magic number " + labelMagicNumber + ")");
+            }
+            if(numberOfImages < datasetSize || numberOfLabels < datasetSize){
+                throw new IOException("Requested " + datasetSize + " images, but the files contain "
+                        + numberOfImages + " images and " + numberOfLabels + " labels");
+            }
+
+            byte[] pixels = new byte[imageSize];
+            for(int i = 0; i < datasetSize; i++) {
+                labels[i] = labelStream.readUnsignedByte();
+                imageStream.readFully(pixels);
+                for(int p = 0; p < imageSize; p++){
+                    images[i][p] = (pixels[p] & 0xFF) / 255.0;
                 }
             }
-            images[i] = image;
-            //printImage(i, nRows, nCols); // check if the data is loaded properly -- words so far i can tell
         }
-        dataInputStream.close();
-        labelInputStream.close();
     }
 
     public double[][] getImages(){
@@ -65,18 +67,15 @@ public class MNISTImageData {
     public int[] getLabels(){
         return labels;
     }
-	
+
     public void printImage(int image, int nRows, int nCols){
-        System.out.println("Image: " + image);
+        System.out.println("Image: " + image + ", label: " + labels[image]);
         for(int row = 0; row < nRows; row++){
             for(int col = 0; col < nCols; col++){
-                double pixel = images[image][row*nCols + col];
-                System.out.print(pixel + " ");
+                System.out.print(images[image][row*nCols + col] > 0.5 ? '#' : '.');
             }
             System.out.print("\n");
         }
         System.out.println("");
     }
-
-
 }
