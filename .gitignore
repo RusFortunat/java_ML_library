@@ -1,2 +1,36 @@
+# Build output (Maven)
 /target/
+
+# MNIST dataset: download it yourself, see README
 /data/
+
+# IDE settings: personal to each developer
+## IntelliJ IDEA
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+## NetBeans
+nbproject/
+nbactions.xml
+nb-configuration.xml
+## Eclipse
+.classpath
+.project
+.settings/
+bin/
+## VS Code
+.vscode/
+
+# Compiled Java files and logs
+*.class
+*.log
+hs_err_pid*.log
+
+# OS-generated files
+## macOS Finder metadata
+.DS_Store
+## Windows
+Thumbs.db
+desktop.ini
