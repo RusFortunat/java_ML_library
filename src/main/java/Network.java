@@ -1,192 +1,100 @@
 /**
  * @author RusFortunat, i.e., Ruslan Mukhamadiarov
  */
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Random;
 
-// Fully-connected network: input -> hidden (ReLU) -> output (softmax), trained with
-// cross-entropy loss and the Adam optimizer. At the moment just 1 hidden layer.
+// Feed-forward fully-connected network with any number of layers:
+// input -> [hidden layers with ReLU] -> output layer -> softmax.
+// Trained with cross-entropy loss and the Adam optimizer.
 public class Network {
     private double learningRate;
-    private final int inputSize;
-    private final int hiddenSize;
-    private final int outputSize;
-    private double predictionAccuracy;
-    private final double[] hiddenVector; // hidden activations after ReLU
-    private final double[] outputVector; // softmax probabilities
+    private final int[] layerSizes;
+    private final DenseLayer[] layers;
+    private final double[] outputVector; // softmax probabilities of the last forward() call
     private final double[] outputDelta;  // dLoss/dLogits for the current sample
-    private final double[] hiddenDelta;  // dLoss/dHidden for the current sample
     private final Random random;
-    // NN params
-    private final double[][] firstLayerWeights;
-    private final double[] firstLayerBiases;
-    private final double[][] secondLayerWeights;
-    private final double[] secondLayerBiases;
-    // gradients, averaged over a minibatch
-    private final double[][] GRADfirstLayerWeights;
-    private final double[] GRADfirstLayerBiases;
-    private final double[][] GRADsecondLayerWeights;
-    private final double[] GRADsecondLayerBiases;
-    // Adam optimizer state: first (m) and second (v) moment estimates of the gradients
+    private double predictionAccuracy;
+    private long adamStep = 0;
     private static final double BETA1 = 0.9;
     private static final double BETA2 = 0.999;
-    private static final double EPSILON = 1e-8;
-    private long adamStep = 0;
-    private final double[][] mW1, vW1, mW2, vW2;
-    private final double[] mB1, vB1, mB2, vB2;
 
-    public Network(double learningRate, int inputSize, int hiddenSize, int outputSize){
-        this(learningRate, inputSize, hiddenSize, outputSize, System.nanoTime());
-    }
-
-    // initialize a fully-connected neural network with random weights and zero biases
-    public Network(double learningRate, int inputSize, int hiddenSize, int outputSize, long seed){
+    // layerSizes: input size, hidden layer sizes..., output size, e.g. 784, 256, 128, 10
+    public Network(double learningRate, long seed, int... layerSizes){
+        if(layerSizes.length < 2){
+            throw new IllegalArgumentException("Need at least an input and an output size");
+        }
+        for(int size : layerSizes){
+            if(size <= 0) throw new IllegalArgumentException("Layer sizes must be positive: " + Arrays.toString(layerSizes));
+        }
         this.learningRate = learningRate;
-        this.inputSize = inputSize;
-        this.hiddenSize = hiddenSize;
-        this.outputSize = outputSize;
+        this.layerSizes = layerSizes.clone();
         this.random = new Random(seed);
-        this.hiddenVector = new double[hiddenSize];
+        this.layers = new DenseLayer[layerSizes.length - 1];
+        for(int l = 0; l < layers.length; l++){
+            boolean isOutput = (l == layers.length - 1);
+            layers[l] = new DenseLayer(layerSizes[l], layerSizes[l + 1], isOutput, random);
+        }
+        int outputSize = layerSizes[layerSizes.length - 1];
         this.outputVector = new double[outputSize];
         this.outputDelta = new double[outputSize];
-        this.hiddenDelta = new double[hiddenSize];
-        this.firstLayerWeights = new double[hiddenSize][inputSize];
-        this.firstLayerBiases = new double[hiddenSize];
-        this.secondLayerWeights = new double[outputSize][hiddenSize];
-        this.secondLayerBiases = new double[outputSize];
-        this.GRADfirstLayerWeights = new double[hiddenSize][inputSize];
-        this.GRADfirstLayerBiases = new double[hiddenSize];
-        this.GRADsecondLayerWeights = new double[outputSize][hiddenSize];
-        this.GRADsecondLayerBiases = new double[outputSize];
-        this.mW1 = new double[hiddenSize][inputSize];
-        this.vW1 = new double[hiddenSize][inputSize];
-        this.mB1 = new double[hiddenSize];
-        this.vB1 = new double[hiddenSize];
-        this.mW2 = new double[outputSize][hiddenSize];
-        this.vW2 = new double[outputSize][hiddenSize];
-        this.mB2 = new double[outputSize];
-        this.vB2 = new double[outputSize];
-
-        // He initialization: gaussian with std = sqrt(2 / fanIn), the standard choice for ReLU layers.
-        // It keeps the scale of the activations roughly the same from layer to layer.
-        double stdW1 = Math.sqrt(2.0 / inputSize);
-        for(int i = 0; i < hiddenSize; i++){
-            for(int j = 0; j < inputSize; j++) {
-                firstLayerWeights[i][j] = random.nextGaussian() * stdW1;
-            }
-        }
-        double stdW2 = Math.sqrt(2.0 / hiddenSize);
-        for(int i = 0; i < outputSize; i++){
-            for(int j = 0; j < hiddenSize; j++) {
-                secondLayerWeights[i][j] = random.nextGaussian() * stdW2;
-            }
-        }
     }
 
-    // feed-forward propagation:
-    // 1. hidden = ReLU(W1 * input + b1)  -- ReLU acts on the whole weighted sum, the bias is added once
-    // 2. logits = W2 * hidden + b2       -- no activation on the last layer
-    // 3. output = softmax(logits)        -- probability distribution over the labels
-    public void forward(double[] input){
-        for(int i = 0; i < hiddenSize; i++){
-            double[] weights = firstLayerWeights[i];
-            double sum = firstLayerBiases[i];
-            for(int j = 0; j < inputSize; j++){
-                sum += weights[j] * input[j];
-            }
-            hiddenVector[i] = sum > 0 ? sum : 0; // ReLU
-        }
-
-        double maxLogit = Double.NEGATIVE_INFINITY;
-        for(int i = 0; i < outputSize; i++){
-            double[] weights = secondLayerWeights[i];
-            double sum = secondLayerBiases[i];
-            for(int j = 0; j < hiddenSize; j++){
-                sum += weights[j] * hiddenVector[j];
-            }
-            outputVector[i] = sum;
-            if(sum > maxLogit) maxLogit = sum;
+    // runs the input through all layers and applies softmax; returns the probabilities (reused between calls)
+    public double[] forward(double[] input){
+        double[] activations = input;
+        for(DenseLayer layer : layers){
+            activations = layer.forward(activations);
         }
 
         // numerically stable softmax: subtracting the max logit doesn't change the result but prevents overflow
+        double maxLogit = Double.NEGATIVE_INFINITY;
+        for(double logit : activations) maxLogit = Math.max(maxLogit, logit);
         double totalSum = 0.0;
-        for(int i = 0; i < outputSize; i++){
-            outputVector[i] = Math.exp(outputVector[i] - maxLogit);
+        for(int i = 0; i < outputVector.length; i++){
+            outputVector[i] = Math.exp(activations[i] - maxLogit);
             totalSum += outputVector[i];
         }
-        for(int i = 0; i < outputSize; i++){
+        for(int i = 0; i < outputVector.length; i++){
             outputVector[i] /= totalSum;
         }
+        return outputVector;
     }
 
     // Backpropagation for softmax + cross-entropy loss, L = -log(output[label]).
-    // For this pair the gradient w.r.t. the logits is simply (output - target).
-    // Must be called right after forward(inputVector). Gradients are averaged over the minibatch.
-    public void computeGradients(double[] inputVector, int label, int batchSize){
+    // For this pair the gradient w.r.t. the logits is simply (output - target); each layer then
+    // turns the error it receives into the error of its input, from the last layer back to the first.
+    // Must be called right after forward(). Gradients are averaged over the minibatch.
+    public void computeGradients(int label, int batchSize){
         double scale = 1.0 / batchSize;
-        for(int k = 0; k < outputSize; k++){
+        for(int k = 0; k < outputDelta.length; k++){
             outputDelta[k] = (outputVector[k] - (k == label ? 1.0 : 0.0)) * scale;
         }
-
-        // Second (final) layer W2 & B2 gradients; also propagate the error back to the hidden layer
-        Arrays.fill(hiddenDelta, 0.0);
-        for(int k = 0; k < outputSize; k++){
-            double delta = outputDelta[k];
-            double[] grad = GRADsecondLayerWeights[k];
-            double[] weights = secondLayerWeights[k];
-            for(int j = 0; j < hiddenSize; j++){
-                grad[j] += delta * hiddenVector[j];
-                hiddenDelta[j] += delta * weights[j];
-            }
-            GRADsecondLayerBiases[k] += delta;
-        }
-
-        // First (starting) layer W1 & B1 gradients
-        for(int i = 0; i < hiddenSize; i++){
-            if(hiddenVector[i] <= 0) continue; // ReLU derivative is 0 here
-            double delta = hiddenDelta[i];
-            double[] grad = GRADfirstLayerWeights[i];
-            for(int j = 0; j < inputSize; j++){
-                grad[j] += delta * inputVector[j];
-            }
-            GRADfirstLayerBiases[i] += delta;
+        double[] delta = outputDelta;
+        for(int l = layers.length - 1; l >= 0; l--){
+            delta = layers[l].backward(delta);
         }
     }
 
-    // update neural network parameters with Adam, i.e., optimizer.step() in PyTorch
+    // update all parameters with Adam, i.e., optimizer.step() in PyTorch
     public void backpropagateError(){
         adamStep++;
         double correction1 = 1.0 - Math.pow(BETA1, adamStep);
         double correction2 = 1.0 - Math.pow(BETA2, adamStep);
         double stepSize = learningRate * Math.sqrt(correction2) / correction1;
-
-        for(int i = 0; i < hiddenSize; i++){
-            adamUpdate(firstLayerWeights[i], GRADfirstLayerWeights[i], mW1[i], vW1[i], stepSize);
-        }
-        adamUpdate(firstLayerBiases, GRADfirstLayerBiases, mB1, vB1, stepSize);
-        for(int i = 0; i < outputSize; i++){
-            adamUpdate(secondLayerWeights[i], GRADsecondLayerWeights[i], mW2[i], vW2[i], stepSize);
-        }
-        adamUpdate(secondLayerBiases, GRADsecondLayerBiases, mB2, vB2, stepSize);
-    }
-
-    private static void adamUpdate(double[] params, double[] grads, double[] m, double[] v, double stepSize){
-        for(int j = 0; j < params.length; j++){
-            double g = grads[j];
-            m[j] = BETA1 * m[j] + (1 - BETA1) * g;
-            v[j] = BETA2 * v[j] + (1 - BETA2) * g * g;
-            params[j] -= stepSize * m[j] / (Math.sqrt(v[j]) + EPSILON);
+        for(DenseLayer layer : layers){
+            layer.update(stepSize);
         }
     }
 
-    public void train(MNISTImageData trainDataMNIST, int trainingEpisodes, int batchSize){
-        for(int episode = 0; episode < trainingEpisodes; episode++){
-            double loss = trainEpisode(trainDataMNIST, batchSize);
-            System.out.printf("Episode: %d, loss = %.5f%n", episode + 1, loss);
+    public void clearGradients(){
+        for(DenseLayer layer : layers){
+            layer.clearGradients();
         }
-        System.out.println("The training of neural network is done.");
     }
 
     // one pass over the whole shuffled training set; returns the average cross-entropy loss
@@ -212,7 +120,7 @@ public class Network {
                 int imageIndex = indices[start + b];
                 int label = trainLabels[imageIndex];
                 forward(trainImages[imageIndex]);
-                computeGradients(trainImages[imageIndex], label, currentBatchSize);
+                computeGradients(label, currentBatchSize);
                 loss -= Math.log(Math.max(outputVector[label], 1e-15));
             }
             backpropagateError();
@@ -236,21 +144,10 @@ public class Network {
 
     public int getMaxIndex(){
         int maxIndex = 0;
-        double maxValue = outputVector[0];
         for(int i = 1; i < outputVector.length; i++){
-            if(outputVector[i] > maxValue){
-                maxValue = outputVector[i];
-                maxIndex = i;
-            }
+            if(outputVector[i] > outputVector[maxIndex]) maxIndex = i;
         }
         return maxIndex;
-    }
-
-    public void clearGradients(){
-        for(double[] row : GRADfirstLayerWeights) Arrays.fill(row, 0.0);
-        Arrays.fill(GRADfirstLayerBiases, 0.0);
-        for(double[] row : GRADsecondLayerWeights) Arrays.fill(row, 0.0);
-        Arrays.fill(GRADsecondLayerBiases, 0.0);
     }
 
     public double getLearningRate(){
@@ -261,41 +158,86 @@ public class Network {
         this.learningRate = learningRate;
     }
 
-    // save network parameters to a file, in a comma-separated fashion
+    public int[] getLayerSizes(){
+        return layerSizes.clone();
+    }
+
+    // package-private, used by the unit tests
+    DenseLayer[] getLayers(){
+        return layers;
+    }
+
+    // Saves the network to a text file:
+    //   Layer sizes: 784,256,10
+    //   Prediction accuracy: 0.98
+    //   then for every layer a "Layer N weights:" line followed by the comma-separated weights
+    //   (row by row, one row per neuron), and a "Layer N biases:" line followed by the biases.
     public void saveNetworkParameters(String filename) throws IOException{
         try(FileWriter file = new FileWriter(filename)){
-            // metadata
-            file.write("Input layer size: " + inputSize
-                    + "; Hidden layer size: " + hiddenSize + "; Output layer size: " + outputSize + "\n");
-            file.write("Prediction accuracy: " + predictionAccuracy + "\n\n");
-
-            file.write("First layer weights:\n");
-            for(int i = 0; i < hiddenSize; i++){
-                for(int j = 0; j < inputSize; j++) {
-                    file.write(firstLayerWeights[i][j] + ",");
+            file.write("Layer sizes: " + joinSizes(layerSizes) + "\n");
+            file.write("Prediction accuracy: " + predictionAccuracy + "\n");
+            for(int l = 0; l < layers.length; l++){
+                file.write("\nLayer " + (l + 1) + " weights:\n");
+                StringBuilder line = new StringBuilder();
+                for(double[] row : layers[l].weights){
+                    for(double w : row) line.append(w).append(',');
                 }
-            }
-            file.write("\n\n");
+                file.write(line.append('\n').toString());
 
-            file.write("First layer biases:\n");
-            for(int i = 0; i < hiddenSize; i++){
-                file.write(firstLayerBiases[i] + ",");
+                file.write("Layer " + (l + 1) + " biases:\n");
+                line.setLength(0);
+                for(double b : layers[l].biases) line.append(b).append(',');
+                file.write(line.append('\n').toString());
             }
-            file.write("\n\n");
-
-            file.write("Second layer weights:\n");
-            for(int i = 0; i < outputSize; i++){
-                for(int j = 0; j < hiddenSize; j++) {
-                    file.write(secondLayerWeights[i][j] + ",");
-                }
-            }
-            file.write("\n\n");
-
-            file.write("Second layer biases:\n");
-            for(int i = 0; i < outputSize; i++){
-                file.write(secondLayerBiases[i] + ",");
-            }
-            file.write("\n");
         }
+    }
+
+    // Rebuilds a network from a file written by saveNetworkParameters().
+    public static Network loadNetworkParameters(String filename, double learningRate, long seed) throws IOException{
+        try(BufferedReader reader = new BufferedReader(new FileReader(filename))){
+            String header = reader.readLine();
+            if(header == null || !header.startsWith("Layer sizes: ")){
+                throw new IOException(filename + " doesn't start with a 'Layer sizes:' line");
+            }
+            int[] sizes = Arrays.stream(header.substring("Layer sizes: ".length()).split(","))
+                    .map(String::trim).mapToInt(Integer::parseInt).toArray();
+            Network network = new Network(learningRate, seed, sizes);
+
+            for(int l = 0; l < network.layers.length; l++){
+                DenseLayer layer = network.layers[l];
+                double[] weights = readValues(reader, "Layer " + (l + 1) + " weights:",
+                        layer.getOutputSize() * layer.getInputSize(), filename);
+                for(int i = 0; i < layer.getOutputSize(); i++){
+                    System.arraycopy(weights, i * layer.getInputSize(), layer.weights[i], 0, layer.getInputSize());
+                }
+                double[] biases = readValues(reader, "Layer " + (l + 1) + " biases:", layer.getOutputSize(), filename);
+                System.arraycopy(biases, 0, layer.biases, 0, biases.length);
+            }
+            return network;
+        }
+    }
+
+    // skips to the line with the given title and parses the comma-separated values on the line after it
+    private static double[] readValues(BufferedReader reader, String title, int expectedCount, String filename) throws IOException{
+        String line;
+        while((line = reader.readLine()) != null && !line.trim().equals(title)) { }
+        String values = (line == null) ? null : reader.readLine();
+        if(values == null) throw new IOException(filename + ": missing '" + title + "'");
+        String[] tokens = values.split(",");
+        if(tokens.length != expectedCount){
+            throw new IOException(filename + ": '" + title + "' has " + tokens.length + " values, expected " + expectedCount);
+        }
+        double[] result = new double[expectedCount];
+        for(int i = 0; i < expectedCount; i++) result[i] = Double.parseDouble(tokens[i]);
+        return result;
+    }
+
+    private static String joinSizes(int[] sizes){
+        StringBuilder sb = new StringBuilder();
+        for(int i = 0; i < sizes.length; i++){
+            if(i > 0) sb.append(',');
+            sb.append(sizes[i]);
+        }
+        return sb.toString();
     }
 }
